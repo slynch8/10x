@@ -26,7 +26,7 @@ Commands:
 Extras:
     - RDBG_RunToCursor: Run up to selected cursor. User should already started a debugging session before calling this
     - RDBG_GoToCursor: Goes to selected cursor in remedybg and bring it to foreground
-    - RDBG_AddSelectionToWatch: Adds selected text to remedybg's watch window #1
+    - RDBG_AddSelectionToWatch: Adds selected text to remedybg's watch window #1. With no selection, adds the word under the cursor
     - RDBG_StepInto: Steps into line when debugging, also updates the cursor position in 10x according to position in remedybg
     - RDBG_StepOver: Steps over the line when debugging, also updates the cursor position in 10x according to position in remedybg
     - RDBG_StepOut: Steps out of the current line when debugging, also updates the cursor position in 10x according to position in remedybg
@@ -41,6 +41,9 @@ RemedyBG sessions:
     and it will load that next time instead of starting a new session
 
 History:
+  0.14.1
+    - RDBG_AddSelectionToWatch: with no selection, adds the word under the cursor; reports the result in the status bar
+
   0.14
     - Fixed rdbg_String encoding
     - Fixed RDBG_RunToCursor and RDBG_GoToCursor targeting the line above the cursor
@@ -1210,12 +1213,36 @@ def RDBG_Break():
     if gSession is not None:
         gSession.send_command(RDBG_Command.BREAK_EXECUTION)
 
+# Returns the identifier (letters, digits, underscore) under the cursor, or '' if there is none.
+# If the cursor sits right after a word (e.g. at its end), that word is used.
+def _RDBG_GetWordAtCursor()->str:
+    line:str = Editor.GetCurrentLine()
+    x:int = Editor.GetCursorPos()[0]
+    is_word_char = lambda c: c.isalnum() or c == '_'
+    if x >= len(line) or not is_word_char(line[x]):
+        if x > 0 and x - 1 < len(line) and is_word_char(line[x - 1]):
+            x -= 1
+        else:
+            return ''
+    start:int = x
+    while start > 0 and is_word_char(line[start - 1]):
+        start -= 1
+    end:int = x
+    while end < len(line) and is_word_char(line[end]):
+        end += 1
+    return line[start:end]
+
 def RDBG_AddSelectionToWatch():
     global gSession
     if gSession is not None:
-        selection:str = Editor.GetSelection()
-        if selection != '':
-            gSession.send_command(RDBG_Command.ADD_WATCH, expr=selection)
+        expr:str = Editor.GetSelection().strip()
+        if expr == '':
+            expr = _RDBG_GetWordAtCursor()
+        if expr != '':
+            if gSession.send_command(RDBG_Command.ADD_WATCH, expr=expr):
+                Editor.SetStatusBarText('RDBG: Added watch "%s"' % expr)
+            else:
+                Editor.SetStatusBarText('RDBG: Failed to add watch "%s"' % expr)
 
 def RDBG_OpenDebugger():
     RDBG_StartDebugging(run_after_open=False)
