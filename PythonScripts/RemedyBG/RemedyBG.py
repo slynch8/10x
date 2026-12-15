@@ -26,7 +26,7 @@ Commands:
 Extras:
     - RDBG_RunToCursor: Run up to selected cursor. User should already started a debugging session before calling this
     - RDBG_GoToCursor: Goes to selected cursor in remedybg and bring it to foreground
-    - RDBG_AddSelectionToWatch: Adds selected text to remedybg's watch window #1
+    - RDBG_AddSelectionToWatch: Adds selected text to remedybg's watch window #1. With no selection, adds the word under the cursor
     - RDBG_StepInto: Steps into line when debugging, also updates the cursor position in 10x according to position in remedybg
     - RDBG_StepOver: Steps over the line when debugging, also updates the cursor position in 10x according to position in remedybg
     - RDBG_StepOut: Steps out of the current line when debugging, also updates the cursor position in 10x according to position in remedybg
@@ -41,7 +41,27 @@ RemedyBG sessions:
     and it will load that next time instead of starting a new session
 
 History:
-  0.13.3 
+  0.14.1
+    - RDBG_AddSelectionToWatch: with no selection, adds the word under the cursor; reports the result in the status bar
+
+  0.14
+    - Fixed rdbg_String encoding
+    - Fixed RDBG_RunToCursor and RDBG_GoToCursor targeting the line above the cursor
+    - SOURCE_LOCATION_CHANGED event: read the reason as uint16
+    - GET_WINDOW_POS now also reads the trailing is_maximized flag and returns (x, y, w, h, is_maximized)
+    - Fixed endless retry in RDBG_StepOver when the debugger fails to open (it re-launched RemedyBG until the recursion limit)
+    - RDBG_StepInto now opens the debugger when no session exists, like RDBG_StepOver.
+      RDBG_StepOut without a session now steps into the program instead of stepping over
+    - Fixed StopProcessExtraCommand running twice
+    - RDBG_StartDebugging: when the active project/config changes, the program is no longer run twice,
+    - Fixed a crash in "Open current file in debugger" when no session exists; it now opens the debugger first
+    - Fixed a crash when changing debug command-line args if RemedyBG fails to return the session configs
+    - Closing the connection no longer blocks the editor: it waits at most 5 seconds
+    - Breakpoints synced from an existing RemedyBG session now use forward slashes
+    - UPDATE_BREAKPOINT_LINE is no longer sent for breakpoints unknown to RemedyBG.
+    - Removed unused optparse import and WNDENUMPROC
+
+  0.13.3
     - Fix version checking
 
   0.13.2
@@ -214,7 +234,6 @@ History:
 '''
 
 from enum import Enum, IntEnum
-from optparse import Option
 import win32file, win32pipe, pywintypes, win32api, ctypes.wintypes
 import io, os, ctypes, time, typing, subprocess
 import json
@@ -222,7 +241,6 @@ import shutil
 
 from N10X import Editor
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
 RDBG_HANDLE = typing.Any
 RDBG_PREFIX:str = '\\\\.\\pipe\\'
 RDBG_TITLE:str = 'RemedyBG'
@@ -385,6 +403,12 @@ class RDBG_EventType(IntEnum):
     SOURCE_LOCATION_CHANGED = 200
     EXTERNAL_TEXT_EDITOR_LAUNCHED = 201
 
+# Writes an rdbg_String: uint16 byte length followed by the UTF-8 bytes (not nul-terminated)
+def _RDBG_WriteString(buffer:io.BytesIO, s:str):
+    data:bytes = s.encode('utf-8')
+    buffer.write(ctypes.c_uint16(len(data)))
+    buffer.write(data)
+
 class RDBG_Session:
     def __init__(self):
         self.process:subprocess.Popen = None
@@ -407,7 +431,7 @@ class RDBG_Session:
 
     def get_breakpoint(self, bp_id:int):
         if self.cmd_pipe is None:
-            return 0
+            return ('', 0)
         cmd_buffer = io.BytesIO()
         cmd_buffer.write(ctypes.c_uint16(RDBG_Command.GET_BREAKPOINT))
         cmd_buffer.write(ctypes.c_uint32(bp_id))
@@ -459,8 +483,9 @@ class RDBG_Session:
             for bp in rdbg_bps:
                 bp_id = bp['id']
                 if bp_id not in self.breakpoints_rdbg:
-                    id_10x:int = Editor.AddBreakpoint(bp['filename'], bp['line'])
-                    self.breakpoints_rdbg[bp_id] = (id_10x, bp['filename'], bp['line'])
+                    filename:str = bp['filename'].replace('\\', '/')
+                    id_10x:int = Editor.AddBreakpoint(filename, bp['line'])
+                    self.breakpoints_rdbg[bp_id] = (id_10x, filename, bp['line'])
                     self.breakpoints[id_10x] = bp_id
 
     def send_command(self, cmd:RDBG_Command, **cmd_args)->int:
@@ -471,9 +496,7 @@ class RDBG_Session:
         cmd_buffer.write(ctypes.c_uint16(cmd))
 
         if cmd == RDBG_Command.ADD_BREAKPOINT_AT_FILENAME_LINE:
-            filepath:str = cmd_args['filename']
-            cmd_buffer.write(ctypes.c_uint16(len(filepath)))
-            cmd_buffer.write(bytes(filepath, 'utf-8'))
+            _RDBG_WriteString(cmd_buffer, cmd_args['filename'])
             cmd_buffer.write(ctypes.c_uint32(cmd_args['line']))
             cmd_buffer.write(ctypes.c_uint16(0))
         elif cmd == RDBG_Command.DELETE_BREAKPOINT:
@@ -486,9 +509,7 @@ class RDBG_Session:
             else:
                 return 0
         elif cmd == RDBG_Command.GOTO_FILE_AT_LINE:
-            filepath:str = cmd_args['filename']
-            cmd_buffer.write(ctypes.c_uint16(len(filepath)))
-            cmd_buffer.write(bytes(filepath, 'utf-8'))
+            _RDBG_WriteString(cmd_buffer, cmd_args['filename'])
             cmd_buffer.write(ctypes.c_uint32(cmd_args['line']))
         elif cmd == RDBG_Command.START_DEBUGGING:
             cmd_buffer.write(ctypes.c_uint8(0))
@@ -507,23 +528,21 @@ class RDBG_Session:
         elif cmd == RDBG_Command.BRING_DEBUGGER_TO_FOREGROUND:
             pass
         elif cmd == RDBG_Command.RUN_TO_FILE_AT_LINE:
-            filepath:str = cmd_args['filename']
-            cmd_buffer.write(ctypes.c_uint16(len(filepath)))
-            cmd_buffer.write(bytes(filepath, 'utf-8'))
+            _RDBG_WriteString(cmd_buffer, cmd_args['filename'])
             cmd_buffer.write(ctypes.c_uint32(cmd_args['line']))
         elif cmd == RDBG_Command.GET_TARGET_STATE:
             pass
         elif cmd == RDBG_Command.ADD_WATCH:
-            expr:str = cmd_args['expr']
             cmd_buffer.write(ctypes.c_uint8(1)) 	# watch window 1
-            cmd_buffer.write(ctypes.c_uint16(len(expr)))
-            cmd_buffer.write(bytes(expr, 'utf-8'))
-            cmd_buffer.write(ctypes.c_uint16(0))	
+            _RDBG_WriteString(cmd_buffer, cmd_args['expr'])
+            cmd_buffer.write(ctypes.c_uint16(0))	# empty comment
         elif cmd == RDBG_Command.UPDATE_BREAKPOINT_LINE:
             if cmd_args['id'] in self.breakpoints:
                 rdbg_id = self.breakpoints[cmd_args['id']]
                 cmd_buffer.write(ctypes.c_uint32(rdbg_id))
                 cmd_buffer.write(ctypes.c_uint32(cmd_args['line']))
+            else:
+                return 0
         elif cmd == RDBG_Command.SET_WINDOW_POS:
             cmd_buffer.write(ctypes.c_int32(cmd_args['x']))
             cmd_buffer.write(ctypes.c_int32(cmd_args['y']))
@@ -552,18 +571,13 @@ class RDBG_Session:
             pass
         elif cmd == RDBG_Command.MODIFY_SESSION_CONFIG:
             cmd_buffer.write(ctypes.c_uint32(cmd_args['config_id']))
-            cmd_buffer.write(ctypes.c_uint16(len(cmd_args['command'])))
-            cmd_buffer.write(bytes(cmd_args['command'], 'utf-8'))
-            cmd_buffer.write(ctypes.c_uint16(len(cmd_args['command_args'])))
-            cmd_buffer.write(bytes(cmd_args['command_args'], 'utf-8'))
-            cmd_buffer.write(ctypes.c_uint16(len(cmd_args['working_dir'])))
-            cmd_buffer.write(bytes(cmd_args['working_dir'], 'utf-8'))
-            cmd_buffer.write(ctypes.c_uint16(len(cmd_args['env_vars'])))
-            cmd_buffer.write(bytes(cmd_args['env_vars'], 'utf-8'))
+            _RDBG_WriteString(cmd_buffer, cmd_args['command'])
+            _RDBG_WriteString(cmd_buffer, cmd_args['command_args'])
+            _RDBG_WriteString(cmd_buffer, cmd_args['working_dir'])
+            _RDBG_WriteString(cmd_buffer, cmd_args['env_vars'])
             cmd_buffer.write(ctypes.c_uint8(cmd_args['inherit_environment_vars_from_parent']))
             cmd_buffer.write(ctypes.c_uint8(cmd_args['break_at_nominal_entry_point']))
-            cmd_buffer.write(ctypes.c_uint16(len(cmd_args['display_name'])))
-            cmd_buffer.write(bytes(cmd_args['display_name'], 'utf-8'))
+            _RDBG_WriteString(cmd_buffer, cmd_args['display_name'])
         else:
             assert 0
             return 0		# not implemented
@@ -598,7 +612,8 @@ class RDBG_Session:
                 y = int.from_bytes(out_buffer.read(4), 'little')
                 w = int.from_bytes(out_buffer.read(4), 'little')
                 h = int.from_bytes(out_buffer.read(4), 'little')
-                return (x, y, w, h)
+                is_maximized = bool.from_bytes(out_buffer.read(1), 'little')
+                return (x, y, w, h, is_maximized)
             elif cmd == RDBG_Command.GET_IS_SESSION_MODIFIED:
                 return bool.from_bytes(out_buffer.read(1), 'little')
             elif cmd == RDBG_Command.GET_SESSION_FILENAME:
@@ -852,8 +867,9 @@ class RDBG_Session:
             self.send_command(RDBG_Command.SAVE_SESSION)
             self.rdbg_current_session_filepath = None
 
+        exit_sent:bool = False
         if not ignore_send_command and self.process is not None and self.cmd_pipe:
-            self.send_command(RDBG_Command.COMMAND_EXIT_DEBUGGER)
+            exit_sent = self.send_command(RDBG_Command.COMMAND_EXIT_DEBUGGER) == 1
 
         if self.cmd_pipe:
             win32file.CloseHandle(self.cmd_pipe)
@@ -864,8 +880,15 @@ class RDBG_Session:
             self.event_pipe = None
 
         if self.process is not None:
-            self.process.wait()
-            print('RDBG: RemedyBG quit with code: %i' % (self.process.returncode))
+            # Never block the editor's main thread indefinitely: only wait if RemedyBG was asked to exit, and with a timeout
+            if exit_sent:
+                try:
+                    self.process.wait(timeout=5.0)
+                    print('RDBG: RemedyBG quit with code: %i' % (self.process.returncode))
+                except subprocess.TimeoutExpired:
+                    print('RDBG: RemedyBG did not exit in time, leaving it running')
+            else:
+                print('RDBG: Disconnected from RemedyBG, process is left running')
             self.process = None
 
         Editor.ClearStatusBarColour()
@@ -1023,7 +1046,7 @@ class RDBG_Session:
                 elif event_type == RDBG_EventType.SOURCE_LOCATION_CHANGED:
                     filename:str = event_buffer.read(int.from_bytes(event_buffer.read(2), 'little')).decode('utf-8')
                     line:int = int.from_bytes(event_buffer.read(4), 'little')
-                    reason:RDBG_SourceLocChangedReason = int.from_bytes(event_buffer.read(4), 'little')
+                    reason:RDBG_SourceLocChangedReason = int.from_bytes(event_buffer.read(2), 'little')
 
                     if reason != RDBG_SourceLocChangedReason.DRIVER:
                         filename_win = filename
@@ -1073,10 +1096,10 @@ class RDBG_Session:
 
                     if gOptions.stop_debug_command and gOptions.stop_debug_command != '':
                         print('RDBG: Execute:', gOptions.stop_debug_command)
-                        Editor.ExecuteCommand(gOptions.stop_debug_command)
                         cmds = gOptions.stop_debug_command.split(';')
                         for cmd in cmds:
-                            if cmd.strip() != '':
+                            cmd = cmd.strip()
+                            if cmd != '':
                                 Editor.ExecuteCommand(cmd)
 
                 elif event_type == RDBG_EventType.TARGET_STARTED:
@@ -1100,21 +1123,17 @@ def RDBG_StartDebugging(run_after_open = True):
     global gOptions
     global gProcessCache
 
-    if gSession is not None:
-        if gSession.update_active_project():
-            if gOptions.keep_session:
-                gProcessCache[gSession.name] = gSession.process
-                gSession.process = None
-            else:
-                print('RDBG: Project config/platform changed. Restarting RemedyBG ...')
-                
-            gSession.close()
-            gSession = None
-            RDBG_StartDebugging()
-        
-        if run_after_open:
-            gSession.run()
-    else:
+    if gSession is not None and gSession.update_active_project():
+        if gOptions.keep_session:
+            gProcessCache[gSession.name] = gSession.process
+            gSession.process = None
+        else:
+            print('RDBG: Project config/platform changed. Restarting RemedyBG ...')
+
+        gSession.close()
+        gSession = None
+
+    if gSession is None:
         if Editor.GetWorkspaceFilename() == '':
             Editor.ShowMessageBox(RDBG_TITLE, 'No Workspace is opened for debugging')
             return
@@ -1122,11 +1141,12 @@ def RDBG_StartDebugging(run_after_open = True):
         print('RDBG: Workspace: ' + Editor.GetWorkspaceFilename())
 
         gSession = RDBG_Session()
-        if gSession.open_existing() or gSession.open():
-            if run_after_open:
-                gSession.run()			
-        else:
+        if not (gSession.open_existing() or gSession.open()):
             gSession = None
+            return
+
+    if run_after_open:
+        gSession.run()
     
 def RDBG_StopDebugging():
     global gSession
@@ -1156,47 +1176,73 @@ def RDBG_RunToCursor():
     if gSession is not None:
         filename:str = Editor.GetCurrentFilename()
         if filename != '':
-            gSession.send_command(RDBG_Command.RUN_TO_FILE_AT_LINE, filename=filename, line=Editor.GetCursorPos()[1])
+            gSession.send_command(RDBG_Command.RUN_TO_FILE_AT_LINE, filename=filename, line=Editor.GetCursorPos()[1]+1) # RemedyBG lines are 1-based
 
 def RDBG_GoToCursor():
     global gSession
     if gSession is not None:
         filename:str = Editor.GetCurrentFilename()
         if filename != '':
-            gSession.send_command(RDBG_Command.GOTO_FILE_AT_LINE, filename=filename, line=Editor.GetCursorPos()[1])
+            gSession.send_command(RDBG_Command.GOTO_FILE_AT_LINE, filename=filename, line=Editor.GetCursorPos()[1]+1) # RemedyBG lines are 1-based
 
+# Stepping without a session opens the debugger first. Opening can fail, so check gSession again instead of retrying.
 def RDBG_StepInto():
     global gSession
+    if gSession is None:
+        RDBG_StartDebugging(run_after_open=False)
     if gSession is not None:
         gSession.send_command(RDBG_Command.STEP_INTO_BY_LINE)
 
 def RDBG_StepOver():
     global gSession
+    if gSession is None:
+        RDBG_StartDebugging(run_after_open=False)
     if gSession is not None:
         gSession.send_command(RDBG_Command.STEP_OVER_BY_LINE)
-    else:
-        RDBG_StartDebugging(run_after_open=False)
-        RDBG_StepOver()
 
 def RDBG_StepOut():
     global gSession
     if gSession is not None:
         gSession.send_command(RDBG_Command.STEP_OUT)
     else:
-        RDBG_StartDebugging(run_after_open=False)
-        RDBG_StepOver()
+        # Nothing to step out of before the program runs, so start it and step into it instead
+        RDBG_StepInto()
 
 def RDBG_Break():
     global gSession
     if gSession is not None:
         gSession.send_command(RDBG_Command.BREAK_EXECUTION)
 
+# Returns the identifier (letters, digits, underscore) under the cursor, or '' if there is none.
+# If the cursor sits right after a word (e.g. at its end), that word is used.
+def _RDBG_GetWordAtCursor()->str:
+    line:str = Editor.GetCurrentLine()
+    x:int = Editor.GetCursorPos()[0]
+    is_word_char = lambda c: c.isalnum() or c == '_'
+    if x >= len(line) or not is_word_char(line[x]):
+        if x > 0 and x - 1 < len(line) and is_word_char(line[x - 1]):
+            x -= 1
+        else:
+            return ''
+    start:int = x
+    while start > 0 and is_word_char(line[start - 1]):
+        start -= 1
+    end:int = x
+    while end < len(line) and is_word_char(line[end]):
+        end += 1
+    return line[start:end]
+
 def RDBG_AddSelectionToWatch():
     global gSession
     if gSession is not None:
-        selection:str = Editor.GetSelection()
-        if selection != '':
-            gSession.send_command(RDBG_Command.ADD_WATCH, expr=selection)
+        expr:str = Editor.GetSelection().strip()
+        if expr == '':
+            expr = _RDBG_GetWordAtCursor()
+        if expr != '':
+            if gSession.send_command(RDBG_Command.ADD_WATCH, expr=expr):
+                Editor.SetStatusBarText('RDBG: Added watch "%s"' % expr)
+            else:
+                Editor.SetStatusBarText('RDBG: Failed to add watch "%s"' % expr)
 
 def RDBG_OpenDebugger():
     RDBG_StartDebugging(run_after_open=False)
@@ -1284,6 +1330,8 @@ def _RDBG_DebugCommandLineChanged():
     if gSession is not None:
         config_id:int = gSession.send_command(RDBG_Command.GET_ACTIVE_SESSION_CONFIG)
         configs = gSession.send_command(RDBG_Command.GET_SESSION_CONFIGS)
+        if not config_id or not isinstance(configs, list):
+            return
         for config in configs:
             if config['id'] == config_id:
                 config['command'] = os.path.abspath(Editor.GetDebugCommand())
@@ -1302,7 +1350,10 @@ def _RDBG_DebugCommandLineChanged():
     
 def _RDBG_OpenCurrentFileInDebugger(filename, line)->bool:
     if gOptions.hook_calls:
-        gSession.send_command(RDBG_Command.GOTO_FILE_AT_LINE, filename=filename, line=line[1]+1)
+        if gSession is None:
+            RDBG_StartDebugging(run_after_open=False)
+        if gSession is not None:
+            gSession.send_command(RDBG_Command.GOTO_FILE_AT_LINE, filename=filename, line=line[1]+1)
         return True
     else:
         return False
